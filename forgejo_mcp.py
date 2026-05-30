@@ -5,6 +5,8 @@ Runs as a stdio MCP server via FastMCP.
 
 import json
 import os
+import subprocess
+import tempfile
 from typing import Optional
 
 import requests
@@ -341,6 +343,85 @@ def forgejo_search(query: str, search_type: str = "repos") -> str:
             return json.dumps(result, indent=2)
     except Exception as e:
         return json.dumps({"error": str(e)})
+
+
+@mcp.tool()
+def forgejo_push_to_github(owner: str, repo: str, github_name: str = "",
+                           github_owner: str = "slothitude") -> str:
+    """Push a Forgejo repo to GitHub as a public repo. Pushes the default
+    branch only — no branch/tag juggling.
+    Args:
+        owner: Forgejo repo owner.
+        repo: Forgejo repo name.
+        github_name: Name on GitHub (defaults to same as repo).
+        github_owner: GitHub owner/org (defaults to "slothitude").
+    """
+    import shutil
+    import time
+    github_repo = github_name or repo
+    github_url = f"https://github.com/{github_owner}/{github_repo}"
+    tmp = tempfile.mkdtemp(prefix="forgejo-push-")
+    clone_dir = os.path.join(tmp, repo)
+    log_path = os.path.join(tmp, "push.log")
+    log = []
+
+    def step(name, cmd, timeout=60):
+        log.append(f"[{time.strftime('%H:%M:%S')}] STEP: {name}")
+        log.append(f"  CMD: {' '.join(cmd)}")
+        r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, timeout=timeout)
+        log.append(f"  EXIT: {r.returncode}")
+        if r.stdout.strip():
+            log.append(f"  STDOUT: {r.stdout.strip()[:500]}")
+        if r.stderr.strip():
+            log.append(f"  STDERR: {r.stderr.strip()[:500]}")
+        return r
+
+    try:
+        step("clone", ["git", "clone", f"{FORGEJO_URL}/{owner}/{repo}.git", clone_dir], 60)
+        if log[-1].startswith("  EXIT: 1") or log[-1].startswith("  EXIT: 2"):
+            open(log_path, "w").write("\n".join(log))
+            return json.dumps({"error": "clone failed", "log": "\n".join(log)})
+
+        step("rename-origin", ["git", "-C", clone_dir, "remote", "rename", "origin", "forgejo"], 10)
+
+        r = step("gh-repo-create",
+                 ["gh", "repo", "create", f"{github_owner}/{github_repo}",
+                  "--public", "--source", clone_dir, "--push",
+                  "--description", f"Mirrored from Forgejo: {owner}/{repo}"], 120)
+        if r.returncode == 0:
+            open(log_path, "w").write("\n".join(log))
+            return json.dumps({
+                "status": "ok",
+                "forgejo": f"{FORGEJO_URL}/{owner}/{repo}",
+                "github": f"{github_url}",
+                "log": "\n".join(log),
+            })
+
+        # Fallback: repo already exists
+        log.append(f"[{time.strftime('%H:%M:%S')}] FALLBACK: repo exists, pushing manually")
+        step("gh-auth-setup", ["gh", "auth", "setup-git"], 15)
+        step("remote-add", ["git", "-C", clone_dir, "remote", "add", "origin", f"{github_url}.git"], 10)
+        r = step("git-push", ["git", "-C", clone_dir, "push", "-u", "origin", "HEAD"], 120)
+        if r.returncode != 0:
+            open(log_path, "w").write("\n".join(log))
+            return json.dumps({"error": "push failed", "log": "\n".join(log)})
+
+        open(log_path, "w").write("\n".join(log))
+        return json.dumps({
+            "status": "ok",
+            "forgejo": f"{FORGEJO_URL}/{owner}/{repo}",
+            "github": f"{github_url}",
+            "log": "\n".join(log),
+        })
+    except subprocess.TimeoutExpired:
+        open(log_path, "w").write("\n".join(log) + f"\n[{time.strftime('%H:%M:%S')}] TIMEOUT")
+        return json.dumps({"error": "operation timed out", "log": "\n".join(log)})
+    except Exception as e:
+        open(log_path, "w").write("\n".join(log) + f"\n[{time.strftime('%H:%M:%S')}] EXCEPTION: {e}")
+        return json.dumps({"error": str(e), "log": "\n".join(log)})
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
